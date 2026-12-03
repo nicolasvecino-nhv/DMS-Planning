@@ -258,6 +258,10 @@ with tab_mon:
 # TAB 3: GESTIÓN DE SLA Y FALLAS (POR RUTA ÚNICA)
 # =====================================================================
 with tab_sla:
+    # --- DIAGNÓSTICO TEMPORAL RUTA 14900 ---
+    df_debug = df_full[df_full['Ruta'].astype(str).str.contains('14900')]
+    st.warning("🔍 Diagnóstico Ruta 14900:")
+    st.dataframe(df_debug[['Ruta', 'Fecha_Cita', 'Ingreso_Real', 'Egreso_Real', 'dt_real', 'dt_In', 'dt_Out', 'Estadia_Hs', 'Desvio_Total_Hs', 'Motivo_Demora']])
     st.markdown("<h2 style='text-align: left;'>📉 Gestión de SLA y Análisis de Fallas</h2>", unsafe_allow_html=True)
     
     if not df_full.empty and 'Desvio_Total_Hs' in df_full.columns:
