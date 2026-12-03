@@ -101,8 +101,12 @@ def safe_time(val, base_dt):
             partes = s.split(":")
             return base_dt.replace(hour=int(partes[0]), minute=int(partes[1]), second=0, microsecond=0)
         
-        # 2. Si viene como objeto datetime o string completo ("26/10/2026 23:00")
-        dt = pd.to_datetime(s, errors='coerce', dayfirst=True)
+        # 2. Si viene con barras ("26/10/2026 23:00") usa dayfirst=True; si es ISO ("2026-12-01T...") no invierte
+        if "/" in s:
+            dt = pd.to_datetime(s, errors='coerce', dayfirst=True)
+        else:
+            dt = pd.to_datetime(s, errors='coerce')
+            
         if pd.isna(dt): return pd.NaT
         
         # 3. Escudo histórico para datos viejos (Bug 1899)
