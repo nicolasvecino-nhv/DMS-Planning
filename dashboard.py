@@ -4,13 +4,14 @@ import requests
 import json
 import numpy as np
 import plotly.graph_objects as go
+import plotly.express as px
 from datetime import datetime, timedelta, timezone, date
 
 # =====================================================================
 # CONFIGURACIÓN
 # =====================================================================
 # ⚠️ PEGA AQUÍ TU URL DE GOOGLE APPS SCRIPT:
-URL_GOOGLE_SCRIPT = "https://script.google.com/macros/s/AKfycbysmTIZ_Vz8ZjeGhc0Q01Rk1l9L-RJPx2nd7l0QD8G-dtaeqbjzzHq04bPF8NJPMHcG/exec"
+URL_GOOGLE_SCRIPT = "TU_NUEVA_URL_AQUI"
 
 st.set_page_config(layout="wide", page_title="WMS Dashboard", page_icon="📦")
 
@@ -102,7 +103,7 @@ def safe_time(val, base_dt):
             return base_dt.replace(hour=int(partes[0]), minute=int(partes[1]), second=0, microsecond=0)
         
         # 2. Si viene como objeto datetime o string completo ("26/10/2026 23:00")
-        dt = pd.to_datetime(s, errors='coerce')
+        dt = pd.to_datetime(s, errors='coerce', dayfirst=True)
         if pd.isna(dt): return pd.NaT
         
         # 3. Escudo histórico para datos viejos (Bug 1899)
@@ -187,7 +188,13 @@ if not df_full.empty:
     df_full['Hora_SLA_Base'] = df_full[['dt_real', 'dt_In']].max(axis=1)
     df_full['Desvio_Total_Hs'] = (df_full['dt_Out'] - df_full['Hora_SLA_Base']).dt.total_seconds() / 3600
 
-tab_op, tab_mon, tab_sup, tab_res = st.tabs(["📲 Vista Operativa", "📱 Monitor de Cargas", "⚙️ Supervisor (Carga)", "📊 Resumen Ejecutivo"])
+tab_op, tab_mon, tab_sla, tab_sup, tab_res = st.tabs([
+    "📲 Vista Operativa", 
+    "📱 Monitor de Cargas", 
+    "📉 Gestión de SLA y Fallas", 
+    "⚙️ Supervisor (Carga)", 
+    "📊 Resumen Ejecutivo"
+])
 
 # =====================================================================
 # TAB 1: OPERATIVA
@@ -218,7 +225,6 @@ with tab_op:
             st.write("---")
             _, cb, _ = st.columns([1, 2, 1])
             with cb:
-                # Botón limpio y normal
                 if st.button("🔄 Sincronizar Horarios (Seguridad)", use_container_width=True):
                     with st.spinner("Sincronizando..."):
                         requests.post(URL_GOOGLE_SCRIPT, data=json.dumps({"accion": "SINCRONIZAR_TIEMPOS"}))
@@ -231,71 +237,255 @@ with tab_op:
         st.info("Sin datos para mostrar en Vista Operativa.")
 
 # =====================================================================
-# TAB 2: MONITOR Y FALLAS (AGRUPADO POR RUTA Y CLIENTE)
+# TAB 2: MONITOR DE CARGAS (ANCHO COMPLETO)
 # =====================================================================
 with tab_mon:
-    col_izq, col_der = st.columns([2, 1])
-    with col_izq:
-        st.subheader("🎯 Monitor de Citas")
-        if not df_full.empty and 'dt_real' in df_full.columns:
-            df_m = df_full[~df_full['Estado'].str.contains('DESPACHA', na=False, case=False)].dropna(subset=['dt_real']).copy()
+    st.subheader("🎯 Monitor de Citas")
+    if not df_full.empty and 'dt_real' in df_full.columns:
+        df_m = df_full[~df_full['Estado'].str.contains('DESPACHA', na=False, case=False)].dropna(subset=['dt_real']).copy()
+        if df_m.empty:
+            st.success("No hay citas pendientes en curso.")
+        else:
             ahora = datetime.now(timezone(timedelta(hours=-3))).replace(tzinfo=None)
             for f_str, grp in df_m.groupby(df_m['dt_real'].dt.strftime('%d/%m %H:%M')):
                 min_d = (ahora - grp['dt_real'].iloc[0]).total_seconds() / 60
                 pes = grp['Estado'].map(ESTADO_PESO).min() if 'Estado' in grp.columns else 12
                 c_col, t = ("card-red", "🚨 Cita cumplida (Falta control)") if min_d >= 0 and pes < 8 else (("card-yellow", "🟡 Ventana 3hs") if 0 <= min_d <= 180 else (("card-red", "🚨 Vencido") if min_d > 180 else ("card-green", f"🟢 Faltan {int(abs(min_d))}m")))
-                st.markdown(f"<div class='{c_col}'><b>Cita: {f_str}</b> | {t} | Órdenes: {len(grp)}</div>", unsafe_allow_html=True)
-                
-    with col_der:
-        st.subheader("⚠️ Desvíos SLA (>3Hs)")
-        if not df_full.empty and 'Desvio_Total_Hs' in df_full.columns:
-            df_fallas = df_full[(df_full['Desvio_Total_Hs'] > 3) & (df_full['Motivo_Demora'].astype(str).str.strip() == "")].copy()
-            if df_fallas.empty: 
-                st.success("Sin desvíos pendientes de justificar.")
-            else:
-                rutas_fallas = df_fallas['Ruta'].unique()
-                st.warning(f"{len(rutas_fallas)} Rutas requieren justificación (total {len(df_fallas)} órdenes).")
-                
-                # Agrupar por Ruta para cargar todo junto
-                fallas_dict = {}
-                for ruta in rutas_fallas:
-                    df_ruta = df_fallas[df_fallas['Ruta'] == ruta]
-                    clientes = " | ".join(df_ruta['Cliente'].unique())
-                    desvio_max = df_ruta['Desvio_Total_Hs'].max()
-                    ids_entrega = df_ruta['Id_Entrega'].tolist()
-                    
-                    label = f"Ruta: {ruta} - Cliente: {clientes} - Desvío: {desvio_max:.1f}hs"
-                    fallas_dict[label] = ids_entrega
-                
-                f_sel = st.selectbox("Seleccione Ruta a Justificar:", list(fallas_dict.keys()))
-                
-                # 📌 LISTA DESPLEGABLE DE MOTIVOS ESTANDARIZADA
-                lista_motivos = [
-                    "Seleccione un motivo...",
-                    "Reacondicionamiento por orden.",
-                    "Reacondicionamiento por transporte.",
-                    "Falla de Infolog.",
-                    "Facturacion - Lote",
-                    "Facturacion",
-                    "Prioridad por camion tarde.",
-                    "Preparacion.",
-                    "Complejidad en secuencia de carga.",
-                    "Tte Rechazado.",
-                    "Operacion Tarde"
-                    
-                ]
-                mot = st.selectbox("Motivo de Falla (Justificación):", lista_motivos)
-                
-                if st.button("Guardar Motivo (Aplica a toda la ruta)", use_container_width=True) and mot != "Seleccione un motivo...":
+                st.markdown(f"<div class='{c_col}'><b>Cita: {f_str}</b> | {t} | Órdenes: {len(grp)} | Rutas: {grp['Ruta'].nunique()}</div>", unsafe_allow_html=True)
+    else:
+        st.info("Sin datos para mostrar en Monitor de Citas.")
+
+# =====================================================================
+# TAB 3: GESTIÓN DE SLA Y FALLAS (POR RUTA ÚNICA)
+# =====================================================================
+with tab_sla:
+    st.markdown("<h2 style='text-align: left;'>📉 Gestión de SLA y Análisis de Fallas</h2>", unsafe_allow_html=True)
+    
+    if not df_full.empty and 'Desvio_Total_Hs' in df_full.columns:
+        # -----------------------------------------------------------------
+        # SECCIÓN 1: CARGA DE JUSTIFICACIONES PENDIENTES (>3 Hs)
+        # -----------------------------------------------------------------
+        st.markdown("### ⚠️ Carga de Justificaciones Pendientes (>3 Hs)")
+        df_fallas_pte = df_full[(df_full['Desvio_Total_Hs'] > 3) & (df_full['Motivo_Demora'].astype(str).str.strip() == "")].copy()
+        
+        if df_fallas_pte.empty:
+            st.success("✅ Sin desvíos pendientes de justificar.")
+        else:
+            rutas_fallas = df_fallas_pte['Ruta'].unique()
+            st.warning(f"{len(rutas_fallas)} Rutas requieren justificación (total {len(df_fallas_pte)} órdenes).")
+            
+            fallas_dict = {}
+            for ruta in rutas_fallas:
+                df_ruta = df_fallas_pte[df_fallas_pte['Ruta'] == ruta]
+                clientes = " | ".join(df_ruta['Cliente'].unique())
+                desvio_max = df_ruta['Desvio_Total_Hs'].max()
+                ids_entrega = df_ruta['Id_Entrega'].tolist()
+                label = f"Ruta: {ruta} - Cliente: {clientes} - Desvío: {desvio_max:.1f}hs"
+                fallas_dict[label] = ids_entrega
+            
+            lista_motivos = [
+                "Seleccione un motivo...",
+                "Reacondicionamiento por orden.",
+                "Reacondicionamiento por transporte.",
+                "Falla de Infolog.",
+                "Facturacion - Lote",
+                "Facturacion",
+                "Prioridad por camion tarde.",
+                "Preparacion.",
+                "Complejidad en secuencia de carga."
+            ]
+            
+            c_sel1, c_sel2, c_sel3 = st.columns([3, 2, 1])
+            with c_sel1:
+                f_sel = st.selectbox("Seleccione Ruta a Justificar:", list(fallas_dict.keys()), key="sla_ruta_sel")
+            with c_sel2:
+                mot = st.selectbox("Motivo de Falla (Justificación):", lista_motivos, key="sla_motivo_sel")
+            with c_sel3:
+                st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+                if st.button("💾 Guardar Motivo", use_container_width=True) and mot != "Seleccione un motivo...":
                     with st.spinner("Guardando..."):
-                        ids_to_update = fallas_dict[f_sel]
-                        for id_ent in ids_to_update:
+                        for id_ent in fallas_dict[f_sel]:
                             requests.post(URL_GOOGLE_SCRIPT, data=json.dumps({"accion": "CARGAR_MOTIVO", "Id_Entrega": str(id_ent), "Motivo": mot}))
                     obtener_datos.clear()
                     st.rerun()
 
+        st.write("---")
+
+        # -----------------------------------------------------------------
+        # AGRUPACIÓN MAESTRA POR RUTA ÚNICA
+        # -----------------------------------------------------------------
+        def primer_motivo(serie):
+            validos = [str(x).strip() for x in serie if pd.notna(x) and str(x).strip() != ""]
+            return validos[0] if validos else "Sin Justificar"
+
+        df_rutas = df_full.groupby('Ruta', as_index=False).agg(
+            dt_real=('dt_real', 'min'),
+            dt_In=('dt_In', 'min'),
+            dt_Out=('dt_Out', 'max'),
+            Desvio_Total_Hs=('Desvio_Total_Hs', 'max'),
+            Cliente=('Cliente', lambda x: " | ".join(sorted(set(x)))),
+            Motivo=('Motivo_Demora', primer_motivo),
+            Despachada=('Estado', lambda x: any(x.str.contains('DESPACHA', na=False, case=False)))
+        )
+        # Consideramos camión cargado/despachado si tiene egreso real o estado despachado
+        df_rutas['Cargado'] = df_rutas['dt_Out'].notna() | df_rutas['Despachada']
+        df_rutas['Es_Falla'] = df_rutas['Desvio_Total_Hs'] > 3
+        df_rutas['Fecha_Date'] = df_rutas['dt_real'].apply(lambda x: x.date() if pd.notna(x) else None)
+
+        # -----------------------------------------------------------------
+        # SECCIÓN 2: GRÁFICOS (TENDENCIA % FALLAS Y MOTIVOS)
+        # -----------------------------------------------------------------
+        g_col1, g_col2 = st.columns(2)
+
+        with g_col1:
+            st.markdown("### 📊 Tendencia % Fallas SLA (sobre Camiones Cargados)")
+            now_sla = datetime.now(timezone(timedelta(hours=-3))).replace(tzinfo=None)
+            hoy_sla = now_sla.date()
+            ayer_sla = hoy_sla - timedelta(days=1)
+            primer_dia_mes_act = hoy_sla.replace(day=1)
+            ultimo_dia_mes_pas = primer_dia_mes_act - timedelta(days=1)
+            primer_dia_mes_pas = ultimo_dia_mes_pas.replace(day=1)
+
+            periodos_sla = [
+                ("Mes Pasado", lambda d: d is not None and primer_dia_mes_pas <= d <= ultimo_dia_mes_pas),
+                ("Mes Actual", lambda d: d is not None and primer_dia_mes_act <= d <= hoy_sla),
+                ("Ayer", lambda d: d is not None and d == ayer_sla),
+            ]
+
+            etiquetas_p, pcts_p, hover_p = [], [], []
+            for nom_p, fn_filtro in periodos_sla:
+                sub = df_rutas[df_rutas['Fecha_Date'].apply(fn_filtro) & df_rutas['Cargado']]
+                tot_c = len(sub)
+                tot_f = int(sub['Es_Falla'].sum())
+                pct = (tot_f / tot_c * 100) if tot_c > 0 else 0.0
+                etiquetas_p.append(nom_p)
+                pcts_p.append(round(pct, 1))
+                hover_p.append(f"{tot_f} fallas / {tot_c} camiones")
+
+            fig_tend = go.Figure()
+            fig_tend.add_trace(go.Bar(
+                x=etiquetas_p,
+                y=pcts_p,
+                text=[f"<b>{v:.1f}%</b>" for v in pcts_p],
+                textposition='outside',
+                hovertext=hover_p,
+                hoverinfo='x+y+text',
+                marker_color=['#5c6bc0', '#ef5350', '#ffa726']
+            ))
+            fig_tend.update_layout(
+                height=380,
+                plot_bgcolor='rgba(0,0,0,0)',
+                paper_bgcolor='rgba(0,0,0,0)',
+                font=dict(color='white'),
+                yaxis=dict(title='% Fallas SLA', ticksuffix='%', gridcolor='rgba(255,255,255,0.1)', range=[0, max(pcts_p + [10]) * 1.25]),
+                xaxis=dict(title=''),
+                margin=dict(t=30, b=20, l=20, r=20)
+            )
+            st.plotly_chart(fig_tend, use_container_width=True)
+
+        with g_col2:
+            st.markdown("### 🏷️ Análisis por Motivo de Falla")
+            vista_motivo = st.radio("Agrupar por:", ["Acumulado", "Por Mes", "Por Día"], horizontal=True, key="radio_motivo_sla")
+            
+            df_solo_fallas = df_rutas[df_rutas['Es_Falla']].copy()
+            if df_solo_fallas.empty:
+                st.info("No se registran rutas con desvío mayor a 3 horas.")
+            else:
+                if vista_motivo == "Acumulado":
+                    conteo_mot = df_solo_fallas['Motivo'].value_counts().reset_index()
+                    conteo_mot.columns = ['Motivo', 'Cantidad']
+                    conteo_mot = conteo_mot.sort_values(by='Cantidad', ascending=True)
+                    
+                    fig_mot = go.Figure(go.Bar(
+                        x=conteo_mot['Cantidad'],
+                        y=conteo_mot['Motivo'],
+                        orientation='h',
+                        text=conteo_mot['Cantidad'],
+                        textposition='outside',
+                        marker_color='#E55B3C'
+                    ))
+                    fig_mot.update_layout(
+                        height=335,
+                        plot_bgcolor='rgba(0,0,0,0)',
+                        paper_bgcolor='rgba(0,0,0,0)',
+                        font=dict(color='white'),
+                        xaxis=dict(title='Cantidad de Rutas', gridcolor='rgba(255,255,255,0.1)'),
+                        yaxis=dict(title=''),
+                        margin=dict(t=10, b=20, l=10, r=30)
+                    )
+                    st.plotly_chart(fig_mot, use_container_width=True)
+                else:
+                    df_time_f = df_solo_fallas.dropna(subset=['dt_real']).copy()
+                    if vista_motivo == "Por Mes":
+                        df_time_f['Periodo'] = df_time_f['dt_real'].dt.strftime('%Y-%m')
+                    else:
+                        df_time_f['Periodo'] = df_time_f['dt_real'].dt.strftime('%d/%m')
+                        # Ordenar cronológicamente los días
+                        df_time_f = df_time_f.sort_values('dt_real')
+                    
+                    grp_mot = df_time_f.groupby(['Periodo', 'Motivo'], sort=False).size().reset_index(name='Cantidad')
+                    fig_mot = px.bar(
+                        grp_mot, x='Periodo', y='Cantidad', color='Motivo', barmode='stack', text_auto=True
+                    )
+                    fig_mot.update_layout(
+                        height=335,
+                        plot_bgcolor='rgba(0,0,0,0)',
+                        paper_bgcolor='rgba(0,0,0,0)',
+                        font=dict(color='white'),
+                        xaxis=dict(title=''),
+                        yaxis=dict(title='Rutas', gridcolor='rgba(255,255,255,0.1)'),
+                        legend=dict(orientation="h", yanchor="bottom", y=-0.35, title=""),
+                        margin=dict(t=10, b=20, l=10, r=10)
+                    )
+                    st.plotly_chart(fig_mot, use_container_width=True)
+
+        st.write("---")
+
+        # -----------------------------------------------------------------
+        # SECCIÓN 3: TABLA DETALLE DE FALLAS + TOP 10 CLIENTES
+        # -----------------------------------------------------------------
+        t_col1, t_col2 = st.columns([2, 1])
+
+        with t_col1:
+            st.markdown("### 📋 Detalle de Fallas por Ruta (>3 Hs)")
+            if df_solo_fallas.empty:
+                st.info("Sin fallas registradas.")
+            else:
+                df_tab_f = df_solo_fallas.sort_values(by='dt_real', ascending=False).copy()
+                df_tab_f['Fecha Cita'] = df_tab_f['dt_real'].dt.strftime('%d/%m %H:%M').fillna('-')
+                df_tab_f['Ingreso'] = df_tab_f['dt_In'].dt.strftime('%H:%M').fillna('-')
+                df_tab_f['Egreso'] = df_tab_f['dt_Out'].dt.strftime('%H:%M').fillna('-')
+                df_tab_f['Desvío (Hs)'] = df_tab_f['Desvio_Total_Hs'].apply(lambda x: f"{x:.1f} hs")
+                
+                cols_ver = ['Ruta', 'Cliente', 'Fecha Cita', 'Ingreso', 'Egreso', 'Desvío (Hs)', 'Motivo']
+                st.dataframe(df_tab_f[cols_ver], use_container_width=True, hide_index=True)
+
+        with t_col2:
+            st.markdown("### 🏆 Top 10 Clientes con más Fallas")
+            df_cli_fallas = df_full[df_full['Desvio_Total_Hs'] > 3][['Ruta', 'Cliente']].drop_duplicates()
+            if df_cli_fallas.empty:
+                st.info("Sin datos de clientes.")
+            else:
+                top_cli = df_cli_fallas['Cliente'].value_counts().head(10).reset_index()
+                top_cli.columns = ['Cliente', 'Fallas']
+                total_rutas_falla = len(df_solo_fallas)
+                top_cli['% del Total'] = (top_cli['Fallas'] / total_rutas_falla * 100).round(1) if total_rutas_falla > 0 else 0.0
+                
+                st.dataframe(
+                    top_cli,
+                    column_config={
+                        "Cliente": st.column_config.TextColumn("Cliente"),
+                        "Fallas": st.column_config.NumberColumn("Rutas", format="%d"),
+                        "% del Total": st.column_config.ProgressColumn("% Fallas", max_value=100, format="%.1f%%")
+                    },
+                    use_container_width=True,
+                    hide_index=True
+                )
+    else:
+        st.info("Recolectando datos de SLA...")
+
 # =====================================================================
-# TAB 3: SUPERVISOR (CARGA)
+# TAB 4: SUPERVISOR (CARGA)
 # =====================================================================
 with tab_sup:
     st.subheader("Carga de Planificación")
@@ -332,7 +522,7 @@ with tab_sup:
             st.error(f"Error Excel: {e}")
 
 # =====================================================================
-# TAB 4: RESUMEN EJECUTIVO Y MOTOR DE SIMULACIÓN DE COLAS
+# TAB 5: RESUMEN EJECUTIVO Y MOTOR DE SIMULACIÓN DE COLAS
 # =====================================================================
 with tab_res:
     st.markdown("<h2 style='text-align: left;'>📊 Resumen Ejecutivo y Productividad</h2>", unsafe_allow_html=True)
@@ -510,13 +700,8 @@ with tab_res:
                     if pd.isna(av_pick) or av_pick <= 0:
                         av_pick = 10.0 
                         
-                    # 📌 CÁLCULO DE VELOCIDAD CON FACTOR DE UTILIZACIÓN
-                    # 1. Velocidad neta real (124 cajas/h cuando el average es 10)
                     velocidad_neta = (av_pick / 10.0) * 124.0
-                    
-                    # 2. Prorrateo al reloj (6 horas efectivas sobre 8 horas de turno = factor 0.75)
                     velocidad_persona_reloj = velocidad_neta * (6.0 / 8.0)
-                    
                     velocidad_turno = t['dot'] * velocidad_persona_reloj
                     
                     cap_cajas_restante = horas_disp * velocidad_turno
