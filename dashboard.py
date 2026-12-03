@@ -4,7 +4,6 @@ import requests
 import json
 import numpy as np
 import plotly.graph_objects as go
-import plotly.express as px
 from datetime import datetime, timedelta, timezone, date
 
 # =====================================================================
@@ -327,57 +326,58 @@ with tab_sla:
             Motivo=('Motivo_Demora', primer_motivo),
             Despachada=('Estado', lambda x: any(x.str.contains('DESPACHA', na=False, case=False)))
         )
-        # Consideramos camión cargado/despachado si tiene egreso real o estado despachado
         df_rutas['Cargado'] = df_rutas['dt_Out'].notna() | df_rutas['Despachada']
         df_rutas['Es_Falla'] = df_rutas['Desvio_Total_Hs'] > 3
         df_rutas['Fecha_Date'] = df_rutas['dt_real'].apply(lambda x: x.date() if pd.notna(x) else None)
 
+        # Fechas de referencia
+        now_sla = datetime.now(timezone(timedelta(hours=-3))).replace(tzinfo=None)
+        hoy_sla = now_sla.date()
+        ayer_sla = hoy_sla - timedelta(days=1)
+        primer_dia_mes_act = hoy_sla.replace(day=1)
+        ultimo_dia_mes_pas = primer_dia_mes_act - timedelta(days=1)
+        primer_dia_mes_pas = ultimo_dia_mes_pas.replace(day=1)
+
         # -----------------------------------------------------------------
-        # SECCIÓN 2: GRÁFICOS (TENDENCIA % FALLAS Y MOTIVOS)
+        # SECCIÓN 2: GRÁFICOS (% CUMPLIMIENTO SLA Y MOTIVOS FILTRADOS)
         # -----------------------------------------------------------------
         g_col1, g_col2 = st.columns(2)
 
         with g_col1:
-            st.markdown("### 📊 Tendencia % Fallas SLA (sobre Camiones Cargados)")
-            now_sla = datetime.now(timezone(timedelta(hours=-3))).replace(tzinfo=None)
-            hoy_sla = now_sla.date()
-            ayer_sla = hoy_sla - timedelta(days=1)
-            primer_dia_mes_act = hoy_sla.replace(day=1)
-            ultimo_dia_mes_pas = primer_dia_mes_act - timedelta(days=1)
-            primer_dia_mes_pas = ultimo_dia_mes_pas.replace(day=1)
-
+            st.markdown("### 📊 Cumplimiento SLA (% Camiones OK <= 3 Hs)")
             periodos_sla = [
                 ("Mes Pasado", lambda d: d is not None and primer_dia_mes_pas <= d <= ultimo_dia_mes_pas),
                 ("Mes Actual", lambda d: d is not None and primer_dia_mes_act <= d <= hoy_sla),
                 ("Ayer", lambda d: d is not None and d == ayer_sla),
             ]
 
-            etiquetas_p, pcts_p, hover_p = [], [], []
+            etiquetas_p, pcts_ok, hover_p = [], [], []
             for nom_p, fn_filtro in periodos_sla:
                 sub = df_rutas[df_rutas['Fecha_Date'].apply(fn_filtro) & df_rutas['Cargado']]
                 tot_c = len(sub)
                 tot_f = int(sub['Es_Falla'].sum())
-                pct = (tot_f / tot_c * 100) if tot_c > 0 else 0.0
+                tot_ok = tot_c - tot_f
+                pct = (tot_ok / tot_c * 100) if tot_c > 0 else 0.0
                 etiquetas_p.append(nom_p)
-                pcts_p.append(round(pct, 1))
-                hover_p.append(f"{tot_f} fallas / {tot_c} camiones")
+                pcts_ok.append(round(pct, 1))
+                hover_p.append(f"{tot_ok} OK / {tot_c} camiones (Fallas: {tot_f})")
 
             fig_tend = go.Figure()
             fig_tend.add_trace(go.Bar(
                 x=etiquetas_p,
-                y=pcts_p,
-                text=[f"<b>{v:.1f}%</b>" for v in pcts_p],
+                y=pcts_ok,
+                text=[f"<b>{v:.1f}%</b>" for v in pcts_ok],
                 textposition='outside',
                 hovertext=hover_p,
                 hoverinfo='x+y+text',
-                marker_color=['#5c6bc0', '#ef5350', '#ffa726']
+                marker_color=['#2e7d32', '#43a047', '#66bb6a']
             ))
             fig_tend.update_layout(
                 height=380,
                 plot_bgcolor='rgba(0,0,0,0)',
                 paper_bgcolor='rgba(0,0,0,0)',
                 font=dict(color='white'),
-                yaxis=dict(title='% Fallas SLA', ticksuffix='%', gridcolor='rgba(255,255,255,0.1)', range=[0, max(pcts_p + [10]) * 1.25]),
+                yaxis=dict(title='% Cumplimiento SLA', ticksuffix='%', gridcolor='rgba(255,255,255,0.1)', range=[0, 115]),
                 xaxis=dict(title=''),
                 margin=dict(t=30, b=20, l=20, r=20)
             )
@@ -385,59 +385,47 @@ with tab_sla:
 
         with g_col2:
             st.markdown("### 🏷️ Análisis por Motivo de Falla")
-            vista_motivo = st.radio("Agrupar por:", ["Acumulado", "Por Mes", "Por Día"], horizontal=True, key="radio_motivo_sla")
+            filtro_motivo = st.radio(
+                "Filtrar período:", 
+                ["Acumulado Total", "Mes Actual", "Ayer"], 
+                horizontal=True, 
+                key="radio_motivo_sla"
+            )
             
             df_solo_fallas = df_rutas[df_rutas['Es_Falla']].copy()
-            if df_solo_fallas.empty:
-                st.info("No se registran rutas con desvío mayor a 3 horas.")
+            
+            if filtro_motivo == "Mes Actual":
+                df_mot_filtrado = df_solo_fallas[df_solo_fallas['Fecha_Date'].apply(lambda d: d is not None and primer_dia_mes_act <= d <= hoy_sla)]
+            elif filtro_motivo == "Ayer":
+                df_mot_filtrado = df_solo_fallas[df_solo_fallas['Fecha_Date'].apply(lambda d: d is not None and d == ayer_sla)]
             else:
-                if vista_motivo == "Acumulado":
-                    conteo_mot = df_solo_fallas['Motivo'].value_counts().reset_index()
-                    conteo_mot.columns = ['Motivo', 'Cantidad']
-                    conteo_mot = conteo_mot.sort_values(by='Cantidad', ascending=True)
-                    
-                    fig_mot = go.Figure(go.Bar(
-                        x=conteo_mot['Cantidad'],
-                        y=conteo_mot['Motivo'],
-                        orientation='h',
-                        text=conteo_mot['Cantidad'],
-                        textposition='outside',
-                        marker_color='#E55B3C'
-                    ))
-                    fig_mot.update_layout(
-                        height=335,
-                        plot_bgcolor='rgba(0,0,0,0)',
-                        paper_bgcolor='rgba(0,0,0,0)',
-                        font=dict(color='white'),
-                        xaxis=dict(title='Cantidad de Rutas', gridcolor='rgba(255,255,255,0.1)'),
-                        yaxis=dict(title=''),
-                        margin=dict(t=10, b=20, l=10, r=30)
-                    )
-                    st.plotly_chart(fig_mot, use_container_width=True)
-                else:
-                    df_time_f = df_solo_fallas.dropna(subset=['dt_real']).copy()
-                    if vista_motivo == "Por Mes":
-                        df_time_f['Periodo'] = df_time_f['dt_real'].dt.strftime('%Y-%m')
-                    else:
-                        df_time_f['Periodo'] = df_time_f['dt_real'].dt.strftime('%d/%m')
-                        # Ordenar cronológicamente los días
-                        df_time_f = df_time_f.sort_values('dt_real')
-                    
-                    grp_mot = df_time_f.groupby(['Periodo', 'Motivo'], sort=False).size().reset_index(name='Cantidad')
-                    fig_mot = px.bar(
-                        grp_mot, x='Periodo', y='Cantidad', color='Motivo', barmode='stack', text_auto=True
-                    )
-                    fig_mot.update_layout(
-                        height=335,
-                        plot_bgcolor='rgba(0,0,0,0)',
-                        paper_bgcolor='rgba(0,0,0,0)',
-                        font=dict(color='white'),
-                        xaxis=dict(title=''),
-                        yaxis=dict(title='Rutas', gridcolor='rgba(255,255,255,0.1)'),
-                        legend=dict(orientation="h", yanchor="bottom", y=-0.35, title=""),
-                        margin=dict(t=10, b=20, l=10, r=10)
-                    )
-                    st.plotly_chart(fig_mot, use_container_width=True)
+                df_mot_filtrado = df_solo_fallas
+
+            if df_mot_filtrado.empty:
+                st.info(f"No se registran fallas SLA (>3 hs) para: {filtro_motivo}.")
+            else:
+                conteo_mot = df_mot_filtrado['Motivo'].value_counts().reset_index()
+                conteo_mot.columns = ['Motivo', 'Cantidad']
+                conteo_mot = conteo_mot.sort_values(by='Cantidad', ascending=True)
+                
+                fig_mot = go.Figure(go.Bar(
+                    x=conteo_mot['Cantidad'],
+                    y=conteo_mot['Motivo'],
+                    orientation='h',
+                    text=conteo_mot['Cantidad'],
+                    textposition='outside',
+                    marker_color='#E55B3C'
+                ))
+                fig_mot.update_layout(
+                    height=335,
+                    plot_bgcolor='rgba(0,0,0,0)',
+                    paper_bgcolor='rgba(0,0,0,0)',
+                    font=dict(color='white'),
+                    xaxis=dict(title='Cantidad de Rutas', gridcolor='rgba(255,255,255,0.1)'),
+                    yaxis=dict(title=''),
+                    margin=dict(t=10, b=20, l=10, r=30)
+                )
+                st.plotly_chart(fig_mot, use_container_width=True)
 
         st.write("---")
 
