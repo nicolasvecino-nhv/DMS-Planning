@@ -294,7 +294,8 @@ with tab_sla:
                 "Prioridad por camion tarde.",
                 "Preparacion.",
                 "Complejidad en secuencia de carga.",
-                "Demora en retirar Documentacion"
+                "Demora en retirar Documentacion",
+                "Operacion ID"
             ]
             
             c_sel1, c_sel2, c_sel3 = st.columns([3, 2, 1])
